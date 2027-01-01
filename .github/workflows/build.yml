@@ -1,0 +1,94 @@
+name: Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: Build number
+        required: false
+        type: string
+        default: '1'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out SDK
+        uses: actions/checkout@v4
+        with:
+          repository: flutter/flutter
+          ref: refs/tags/3.50.1
+          path: .sdk
+          persist-credentials: false
+
+      - name: Cache build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/ci-aeuni-cache
+            ~/.pub-cache
+          key: enc-build-${{ runner.os }}-v1-${{ hashFiles('payload.part.*.enc') }}
+          restore-keys: |
+            enc-build-${{ runner.os }}-v1-
+
+      - name: Build encrypted output
+        env:
+          SOURCE_KEY: ${{ secrets.SOURCE_KEY }}
+          ARCHIVE_KEY: ${{ secrets.ARCHIVE_KEY }}
+          EMU_BUILD_NUMBER: ${{ inputs.build_number || '1' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/w"
+          OUT="$GITHUB_WORKSPACE/out"
+          rm -rf "$WORK" "$OUT"
+          mkdir -p "$WORK" "$OUT"
+          cleanup() { rm -rf "$WORK"; }
+          trap cleanup EXIT
+
+          for tool in cmake ninja pkgconf 7z; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              if [ "$tool" = "7z" ]; then brew install p7zip >/dev/null 2>&1; else brew install "$tool" >/dev/null 2>&1; fi
+            fi
+          done
+
+          cat "$GITHUB_WORKSPACE"/payload.part.*.enc \
+            | openssl enc -d -aes-256-cbc -pbkdf2 -iter 310000 -pass env:SOURCE_KEY \
+            | tar -xzf - -C "$WORK"
+
+          FLUTTER_BIN="$GITHUB_WORKSPACE/.sdk/bin/flutter"
+          LOG="$WORK/build.log"
+          "$FLUTTER_BIN" precache --ios >"$LOG" 2>&1 || true
+
+          set +e
+          bash "$WORK/ci/run.sh" "$WORK" "$OUT" "$FLUTTER_BIN" >>"$LOG" 2>&1
+          RC=$?
+          set -e
+
+          if [ "$RC" -ne 0 ] || [ ! -s "$WORK/app-unsigned.ipa" ]; then
+            echo "BUILD_FAILED rc=$RC"
+            openssl enc -aes-256-cbc -pbkdf2 -iter 310000 -salt \
+              -in "$LOG" -out "$OUT/build-log.enc" -pass env:ARCHIVE_KEY
+            7z a -t7z -mhe=on -mx=5 -p"$ARCHIVE_KEY" "$OUT/result.7z" "$OUT/build-log.enc" >/dev/null
+            rm -f "$OUT/build-log.enc"
+            exit 0
+          fi
+
+          7z a -t7z -mhe=on -mx=5 -p"$ARCHIVE_KEY" "$OUT/result.7z" "$WORK/app-unsigned.ipa" >/dev/null
+          echo "BUILD_OK bytes=$(stat -f%z "$OUT/result.7z")"
+
+      - name: Upload encrypted archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-result-enc
+          path: out/result.7z
+          retention-days: 1
+          if-no-files-found: error
